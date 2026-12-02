@@ -60,7 +60,8 @@ def build(rows, policy, previous, changed):
         terms = [normalized(row['title']), *(normalized(tag) for tag in row['tags'])]
         signatures = set().union(*(shingles(term) for term in terms))
         table[key] = {'terms': terms, 'shingles': sorted(signatures)}
-    return {'table': table, 'aliases': policy.aliases, 'cap': policy.term_cap}
+    return {'table': table, 'aliases': policy.aliases, 'cap': policy.term_cap,
+            'boost': policy.context_boost}
 
 
 def contextual_overlap(phrase, prior, limit):
@@ -68,6 +69,31 @@ def contextual_overlap(phrase, prior, limit):
     if not fragments:
         return 0
     return len(set(fragments[:limit]).intersection(prior)) / min(limit, len(fragments))
+
+
+def context_match(follow_up, alias_map, entry, cap):
+    """Expand a follow-up question through the alias dictionary and score its features.
+
+    Returns the bounded affinity in [0, 1] plus an auditable evidence row. An empty
+    follow-up or one without any usable fragment is a neutral, reproducible zero.
+    """
+    expanded, marks = rewrite(follow_up, alias_map)
+    grams = shingles(expanded)
+    if not grams:
+        return 0.0, {'type': 'follow_up', 'raw': follow_up, 'expanded': expanded,
+                     'matched_aliases': [], 'matched_features': [], 'affinity': 0.0}
+    matched_aliases = sorted({span.canon for span in marks})
+    matched_features = sorted({term for term in entry['terms']
+                               if any(token and token in term for token in grams)})
+    # Fraction of the follow-up's bigrams the entry explains; bounded to a unit weight.
+    overlap = min(1.0, len(grams.intersection(entry['shingles'])) / min(len(grams), cap))
+    direct = 1.0 if any(expanded in term for term in entry['terms']) else 0.0
+    # Direct feature containment (e.g. 周末 / 侧厅) outweighs loose bigram overlap.
+    affinity = min(1.0, max(direct, overlap))
+    evidence = {'type': 'follow_up', 'raw': follow_up, 'expanded': expanded,
+                'matched_aliases': matched_aliases, 'matched_features': matched_features,
+                'follow_bigrams': len(grams), 'affinity': round(affinity, 7)}
+    return affinity, evidence
 
 
 def lexical_proof(raw, folded, entry):
@@ -87,6 +113,7 @@ def query(index, rows, request):
     effective = index['cap']
     if not grams:
         return []
+    boost = index.get('boost', .18)
     output = []
     for key, entry in index['table'].items():
         if key not in rows:
@@ -96,14 +123,25 @@ def query(index, rows, request):
             continue
         explanation = lexical_proof(request.query, lookup, entry)
         exact = explanation['whole_phrase']
+        evidence = tuple({'type': 'rewrite', 'start': span.start, 'end': span.end,
+                          'source': request.query[span.start:span.end], 'canonical': span.canon}
+                         for span in marks)
         if exact:
             confidence, method = 1.0, 'phrase'
         else:
-            closeness = max(SequenceMatcher(None, lookup, term, autojunk=False).ratio() for term in entry['terms'])
+            closeness = max(SequenceMatcher(None, lookup, term, autojunk=False).ratio()
+                            for term in entry['terms'])
             confirmation = contextual_overlap(request.follow_up, entry['shingles'], effective)
             confidence, method = min(.98, .61 * overlap + .35 * closeness + .04*confirmation), 'near_phrase'
-        evidence = tuple({'type': 'rewrite', 'start': span.start, 'end': span.end,
-                          'source': request.query[span.start:span.end], 'canonical': span.canon} for span in marks)
-        result = Candidate(key, rows[key], confidence, (*evidence, explanation), source=method)
+        # A follow-up question expands aliases and features, then lifts the entries that
+        # match them. The lift is bounded so it can never exceed a full phrase match.
+        context = ()
+        if request.follow_up:
+            affinity, context_note = context_match(request.follow_up, index['aliases'], entry, effective)
+            context = (context_note,)
+            if affinity > 0:
+                confidence = min(1.0, confidence + boost * affinity)
+                method = 'follow_up' if method == 'phrase' else 'near_follow_up'
+        result = Candidate(key, rows[key], confidence, (*evidence, explanation, *context), source=method)
         output.append(result)
     return output

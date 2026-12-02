@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 import unicodedata
 
-from ..model import ContractError, integer, mapping, text
+from ..model import ContractError, integer, mapping, number, text
 
 
 @dataclass(frozen=True)
@@ -9,6 +9,7 @@ class SearchPolicy:
     aliases: dict
     alias_weights: dict
     term_cap: int
+    context_boost: float
 
     @classmethod
     def load(cls, policy):
@@ -35,7 +36,9 @@ class SearchPolicy:
                 target = clean[target]
             terminal[source] = target
         counts = {key: len(value) for key, value in terminal.items()}
-        return cls(terminal, counts, integer(policy.get('term_cap', 24), 'term_cap', 3, 80))
+        settings = mapping(policy.get('context', {}), 'context')
+        boost = number(settings.get('follow_up_boost', .18), 'follow_up_boost', 0, 1)
+        return cls(terminal, counts, integer(policy.get('term_cap', 24), 'term_cap', 3, 80), boost)
 
 
 def normalized(value):

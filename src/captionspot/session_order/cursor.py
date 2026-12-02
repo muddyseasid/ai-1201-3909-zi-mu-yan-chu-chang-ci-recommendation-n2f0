@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 
 from ..model import Conflict, ContractError, encoded, fingerprint
-from .contracts import canonical_order, render
+from .contracts import DisplayPolicy, diversified_order, render
 
 
 @dataclass(frozen=True)
@@ -93,7 +93,11 @@ def bound_browse(items, start, limit, stamp, count):
 
 
 def decide(snapshot, request, cohort, pool, limit, rule):
-    ordered = canonical_order(pool)[:rule.max_depth]
+    display_plan = DisplayPolicy.load(snapshot.policy)
+    # Diversification is evaluated once over the whole visible pool, not the current
+    # page, so a hall rejected on the quality gap cannot reappear on a later page.
+    ordered, promotions = diversified_order(pool, len(pool), display_plan)
+    ordered = ordered[:rule.max_depth]
     anchor = request_anchor(snapshot, request)
     start = 0
     if request.cursor:
@@ -102,4 +106,6 @@ def decide(snapshot, request, cohort, pool, limit, rule):
         if position is None:
             raise Conflict('CURSOR_POSITION_MISSING')
         start = position+1
-    return bound_browse(ordered,start,limit,anchor,len(pool))
+    fold = bound_browse(ordered, start, limit, anchor, len(pool))
+    fold['group_promotions'] = promotions
+    return fold
